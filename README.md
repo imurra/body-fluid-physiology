@@ -8,13 +8,13 @@ Interactive case activity for teaching ECF volume, serum osmolality and water sh
 Opening screen with the purpose, then six steps per case (diagnosis given):
 1. What is affected (circulation, brain, both, neither) from vital signs and mental status
 2. ECF volume (exam)
-3. Serum osmolality (2 × Na⁺ + glucose/18 + BUN/2.8)
-4. Cells (higher side, water movement, brain)
-5. Kidney (water, salt, appropriate or contributing)
+3. Osmolality and tonicity: total (2 × Na⁺ + glucose/18 + BUN/2.8) and effective (2 × Na⁺ + glucose/18), entered as numbers, then classified
+4. Cells: net water shift, judged on tonicity (acute shift before osmotic equilibration, then the new equilibrium); brain, including 24–48 h adaptation
+5. Kidney (conserving or losing water; sodium avid or not; net effect: compensatory, maladaptive or primary driver)
 6. Case summary
 
 4 cases: diarrhea, SIADH, heart failure, HHS.
-`index.html` is self-contained and works offline.
+`index.html` is self-contained and works offline. Rebuild it from `src/` with `node tools/build.mjs` (needs esbuild).
 
 ## Hosting
 GitHub Pages (Settings → Pages → Deploy from branch `main`, `/ (root)`).

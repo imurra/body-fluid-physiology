@@ -5,11 +5,15 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BASE, labs, run } from './engine';
-import { CASES, Vol, Danger } from './cases';
+import { CASES, Vol, Danger, Role } from './cases';
 
 const TITLE = 'Body Fluid Physiology';
 const STEPS = ['What is affected', 'ECF volume', 'Osmolality', 'Cells', 'Kidney', 'Summary'];
 const NORMAL = 290;                         // serum osmolality, mOsm/kg
+const NORMAL_TON = 285;                     // tonicity (effective osmolality): 2 × Na⁺ + glucose/18 at baseline
+const CALC_TOL = 5;                         // mOsm/kg accepted for a student's calculation (rounding)
+const EQ_BEFORE = 'Acute shift, before osmotic equilibration (conceptual)';
+const EQ_AFTER = "Osmotic equilibrium: the patient's current state";
 const OSM_LO = 275, OSM_HI = 295;           // reference range
 const DIRWORD: Record<-1 | 0 | 1, string> = { [-1]: 'low', 0: 'normal', 1: 'high' };
 const VOLWORD: Record<Vol, string> = { dry: 'decreased', euvolemic: 'normal', wet: 'increased' };
@@ -21,11 +25,10 @@ type Snap = -1 | 0 | 1;
 type Result = { aff?: boolean; vol?: boolean; osm?: boolean; icf?: boolean; water?: boolean; salt?: boolean; role?: boolean };
 const SCORED: [keyof Result, string][] = [
   ['aff', 'What is affected'], ['vol', 'ECF volume'], ['osm', 'Osmolality'], ['icf', 'Cells: net water shift'],
-  ['water', 'Kidney: water'], ['salt', 'Kidney: sodium'], ['role', 'Kidney: response'],
+  ['water', 'Kidney: water'], ['salt', 'Kidney: sodium'], ['role', 'Kidney: net effect'],
 ];
 
 const f0 = (n: number) => Math.round(n).toString();
-const f1 = (n: number) => n.toFixed(1);
 const dirOf = (d: number, eps: number): Snap => (d > eps ? 1 : d < -eps ? -1 : 0);
 
 // ---------- Diagram ----------
@@ -42,12 +45,15 @@ type DiagramProps = {
   max?: number;                      // top of the osmolality axis
   focus?: Focus;                     // the part of the diagram the current step is about
   ghost?: Ghost;                     // faint, tappable outlines for the answer options
+  normal?: number;                   // normal value for the height axis (290 total osmolality; 285 tonicity)
+  axisLabel?: string;                // height axis label
+  stage?: string;                    // caption naming what the picture shows (e.g., before osmotic equilibration)
 };
 type Focus = 'labels' | 'width' | 'height' | 'membrane' | 'dim';
 // Answer options drawn on the diagram. width: ECF litres; height: osmolality; arrow: 1 in, 0 none, -1 out.
 type Ghost = { kind: 'width' | 'height' | 'arrow'; options: { v: any; label: string; val?: string; at: number }[]; chosen?: any; onPick?: (v: any) => void };
 
-function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, arrowGuess, max = 380, focus, ghost }: DiagramProps) {
+function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, arrowGuess, max = 380, focus, ghost, normal = NORMAL, axisLabel = 'Osmolality (mOsm/kg)', stage }: DiagramProps) {
   const W = 600, H = 320, PX = 9, left = 52, mem = left + 36 * PX, top = 24, bottom = 262, MAX = max;
   const y = (o: number) => bottom - (Math.min(o, MAX) / MAX) * (bottom - top);
   const icfY = y(osm);
@@ -66,6 +72,9 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
     className: 'pickable', role: 'button', tabIndex: 0, 'aria-label': o.label, onClick: () => pick(o.v),
     onKeyDown: (e: React.KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(o.v); } },
   } : {};
+  const zoneProps = (o: { v: any }) => ghost?.onPick ? { onClick: () => pick(o.v), 'aria-hidden': true } : {};
+  // Two layers: the large tap zones first, then the labels on top. A label's own hit area is drawn last,
+  // so a tap on a label records that label even where the label overhangs a neighboring zone.
   // Option labels are yellow pills: yellow means "tap here". The chosen one turns solid; the others fade.
   const pill = (o: { v: any; label: string; val?: string }, x: number, cy: number, anchor: 'start' | 'middle' | 'end', minX = left) => {
     const text = tag(o), val = o.val ? ` ${o.val}` : '', w = text.length * 8.4 + val.length * 7.2 + 22, h = 26;
@@ -77,6 +86,7 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
       <g className={`pill${state}${picking && ghost?.chosen == null ? ' pulse' : ''}`}>
         <rect x={cx - w / 2} y={cy - h / 2} width={w} height={h} rx={h / 2} />
         <text x={cx} y={cy + 5} textAnchor="middle">{text}{val && <tspan className="pillval">{val}</tspan>}</text>
+        {picking && <rect x={cx - w / 2 - 4} y={cy - h / 2 - 4} width={w + 8} height={h + 8} className="hit" />}
       </g>
     );
   };
@@ -84,14 +94,14 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
 
   return (
     <svg viewBox={`0 0 ${W} ${H}`} className={`dy-svg${focus === 'dim' ? ' dimmed' : ''}`} role="img"
-      aria-label={`ICF ${f1(icf)} liters at ${f0(osm)} mOsm/kg${ecf != null ? `, ECF ${f1(ecf)} liters at ${f0(ecfOsm ?? osm)} mOsm/kg` : ''}`}>
+      aria-label={`Cells (ICF) at ${f0(osm)} mOsm/kg${ecf != null ? `, ECF at ${f0(ecfOsm ?? osm)} mOsm/kg` : ''}${stage ? `. ${stage}` : ''}`}>
       {[0, 100, 200, 300, 400].filter(t => t <= MAX).map(t => (
         <g key={t}>
           <line x1={left} x2={W - 12} y1={y(t)} y2={y(t)} className="grid" />
           <text x={left - 8} y={y(t) + 4} textAnchor="end" className="tick">{t}</text>
         </g>
       ))}
-      <text x={14} y={(top + bottom) / 2} textAnchor="middle" className="tick" transform={`rotate(-90 14 ${(top + bottom) / 2})`}>Osmolality (mOsm/kg)</text>
+      <text x={14} y={(top + bottom) / 2} textAnchor="middle" className="tick" transform={`rotate(-90 14 ${(top + bottom) / 2})`}>{axisLabel}</text>
 
       <rect {...box(mem - icf * PX, icfY, icf * PX, bottom - icfY)} className="icf" />
       {ecf != null && <rect {...box(mem, ecfY, ecf * PX, bottom - ecfY)} className="ecf" />}
@@ -101,10 +111,11 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
         <text x={mem + preEcf.ecf * PX - 4} y={y(preEcf.osm) - 6} textAnchor="end" className="osmtext ecf-t">before water moved {f0(preEcf.osm)}</text>
       </>}
 
-      <rect x={mem - BASE.icf * PX} y={y(NORMAL)} width={BASE.icf * PX} height={bottom - y(NORMAL)} className="normal" />
-      <rect x={mem} y={y(NORMAL)} width={BASE.ecf * PX} height={bottom - y(NORMAL)} className="normal" />
-      <line x1={left} x2={W - 12} y1={y(NORMAL)} y2={y(NORMAL)} className="ref" />
-      <text x={left + 6} y={y(NORMAL) - 6} className="reftext">normal {NORMAL}</text>
+      <rect x={mem - BASE.icf * PX} y={y(normal)} width={BASE.icf * PX} height={bottom - y(normal)} className="normal" />
+      <rect x={mem} y={y(normal)} width={BASE.ecf * PX} height={bottom - y(normal)} className="normal" />
+      <line x1={left} x2={W - 12} y1={y(normal)} y2={y(normal)} className="ref" />
+      <text x={left + 6} y={y(normal) - 6} className="reftext">normal {normal}</text>
+      {stage && <text x={(left + W - 12) / 2} y={bottom + 50} textAnchor="middle" className="stagecap">{stage}</text>}
 
       {lines.map(l => (
         <g key={l.kind}>
@@ -122,43 +133,46 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
         <marker id="fh" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" className="focushead" /></marker>
       </defs>
 
-      {ghost?.kind === 'width' && (() => {
-        const asc = [...ghost.options].sort((p, q) => p.at - q.at);
-        return shown.map(o => {
-          const k = asc.findIndex(p => p.v === o.v);
-          const x0 = mem + (k === 0 ? 0 : (asc[k - 1].at + o.at) / 2 * PX);
-          const x1 = k === asc.length - 1 ? W - 12 : mem + (asc[k + 1].at + o.at) / 2 * PX;
-          const lx = ghost.onPick ? (x0 + x1) / 2 : mem + o.at * PX - 4;
-          return (
-            <g key={String(o.v)} {...tapProps(o)}>
-              {ghost.onPick && <rect x={x0} y={top - 8} width={x1 - x0} height={bottom - top + 8} className="hit" />}
-              <rect x={mem} y={ecfY} width={o.at * PX} height={bottom - ecfY} className={cls(o)} />
-              {pill(o, lx, ecfY + 24 + (ghost.onPick ? k * 30 : 0), ghost.onPick ? 'middle' : 'end', ghost.onPick ? mem + 6 : left)}
-            </g>
-          );
-        });
+      {ghost && (() => {
+        // Each option: a large tap zone plus its outline, and a label (pill). All zones are drawn first and all
+        // labels last, so a label always sits above every zone and a tap on it records that label.
+        const opts: { o: Ghost['options'][number]; zone: React.ReactNode; label: React.ReactNode }[] = [];
+        if (ghost.kind === 'width') {
+          const asc = [...ghost.options].sort((p, q) => p.at - q.at);
+          for (const o of shown) {
+            const k = asc.findIndex(p => p.v === o.v);
+            const x0 = mem + (k === 0 ? 0 : (asc[k - 1].at + o.at) / 2 * PX);
+            const x1 = k === asc.length - 1 ? W - 12 : mem + (asc[k + 1].at + o.at) / 2 * PX;
+            const lx = ghost.onPick ? (x0 + x1) / 2 : mem + o.at * PX - 4;
+            opts.push({ o,
+              zone: <>{ghost.onPick && <rect x={x0} y={top - 8} width={x1 - x0} height={bottom - top + 8} className="hit" />}
+                <rect x={mem} y={ecfY} width={o.at * PX} height={bottom - ecfY} className={cls(o)} /></>,
+              label: pill(o, lx, ecfY + 24 + (ghost.onPick ? k * 30 : 0), ghost.onPick ? 'middle' : 'end', ghost.onPick ? mem + 6 : left) });
+          }
+        } else if (ghost.kind === 'height') {
+          for (const o of shown) {
+            const k = byY.findIndex(b => b.v === o.v);
+            const yy = y(o.at), up = k > 0 ? y(byY[k - 1].at) : yy - 24, dn = k < byY.length - 1 ? y(byY[k + 1].at) : yy + 24;
+            const t0 = k === 0 ? top - 8 : (yy + up) / 2, b0 = k === byY.length - 1 ? bottom : (yy + dn) / 2;
+            opts.push({ o,
+              zone: <>{ghost.onPick && <rect x={mem} y={t0} width={W - 12 - mem} height={b0 - t0} className="hit" />}
+                <line x1={mem} x2={mem + ecfW} y1={yy} y2={yy} className={cls(o)} /></>,
+              label: pill(o, mem + ecfW + 10, yy, 'start') });
+          }
+        } else {
+          for (const o of shown) {
+            const yy = ay + (ghost.onPick ? -o.at * 40 : 0);
+            opts.push({ o,
+              zone: <>{ghost.onPick && <rect x={left} y={yy - 20} width={W - 12 - left} height={40} className="hit" />}
+                {o.at !== 0 && <line x1={mem + o.at * 50} x2={mem - o.at * 44} y1={yy} y2={yy} className={cls(o)} markerEnd="url(#fh)" />}</>,
+              label: pill(o, o.at === 0 ? mem : mem + 88, yy, o.at === 0 ? 'middle' : 'start') });
+          }
+        }
+        return <>
+          {opts.map(({ o, zone }) => <g key={`z${String(o.v)}`} {...zoneProps(o)}>{zone}</g>)}
+          {opts.map(({ o, label }) => <g key={`p${String(o.v)}`} {...tapProps(o)}>{label}</g>)}
+        </>;
       })()}
-      {ghost?.kind === 'height' && shown.map(o => {
-        const k = byY.findIndex(b => b.v === o.v);
-        const yy = y(o.at), up = k > 0 ? y(byY[k - 1].at) : yy - 24, dn = k < byY.length - 1 ? y(byY[k + 1].at) : yy + 24;
-        return (
-          <g key={String(o.v)} {...tapProps(o)}>
-            {ghost.onPick && (() => { const t0 = k === 0 ? top - 8 : (yy + up) / 2, b0 = k === byY.length - 1 ? bottom : (yy + dn) / 2; return <rect x={mem} y={t0} width={W - 12 - mem} height={b0 - t0} className="hit" />; })()}
-            <line x1={mem} x2={mem + ecfW} y1={yy} y2={yy} className={cls(o)} />
-            {pill(o, mem + ecfW + 10, yy, 'start')}
-          </g>
-        );
-      })}
-      {ghost?.kind === 'arrow' && shown.map(o => {
-        const yy = ay + (ghost.onPick ? -o.at * 40 : 0);
-        return (
-          <g key={String(o.v)} {...tapProps(o)}>
-            {ghost.onPick && <rect x={left} y={yy - 20} width={W - 12 - left} height={40} className="hit" />}
-            {o.at !== 0 && <line x1={mem + o.at * 50} x2={mem - o.at * 44} y1={yy} y2={yy} className={cls(o)} markerEnd="url(#fh)" />}
-            {pill(o, o.at === 0 ? mem : mem + 88, yy, o.at === 0 ? 'middle' : 'start')}
-          </g>
-        );
-      })}
 
       {focus === 'labels' && <>
         <text x={mem - (BASE.icf * PX) / 2} y={top + 16} textAnchor="middle" className="focuslab">brain (cells)</text>
@@ -193,10 +207,8 @@ function Diagram({ ecf, icf, osm, ecfOsm, showOsm, lines = [], preEcf, arrow, ar
       {ecf == null && !ghost && <text x={mem + 12} y={(top + bottom) / 2 + 10} className="tick halo"><tspan x={mem + 12}>The ECF (green) appears</tspan><tspan x={mem + 12} dy="16">once you assess its</tspan><tspan x={mem + 12} dy="16">volume in step 2.</tspan></text>}
 
       <line x1={left} x2={W - 12} y1={bottom} y2={bottom} className="axis" />
-      {[30, 20, 10].map(v => <text key={`i${v}`} x={mem - v * PX} y={bottom + 16} textAnchor="middle" className="tick">{v}</text>)}
-      {[10, 20].map(v => <text key={`e${v}`} x={mem + v * PX} y={bottom + 16} textAnchor="middle" className="tick">{v}</text>)}
-      <text x={mem - 10} y={bottom + 38} textAnchor="end" className="tick">← ICF volume (L)</text>
-      <text x={mem + 10} y={bottom + 38} className="tick">ECF volume (L) →</text>
+      <text x={mem - 10} y={bottom + 24} textAnchor="end" className="tick">← ICF volume</text>
+      <text x={mem + 10} y={bottom + 24} className="tick">ECF volume →</text>
     </svg>
   );
 }
@@ -232,11 +244,11 @@ const RefRanges = () => (
 const UrineGuide = () => (
   <>
     <table className="reftable"><tbody>
-      <tr><td>Urine glucose present (e.g., 4+)</td><td>Excreting water: glucose holds water in the tubule (osmotic diuresis), so a high U<sub>osm</sub> does not mean ADH is acting</td></tr>
-      <tr><td>U<sub>osm</sub> ≤ 100 mOsm/kg</td><td>Excreting water: maximally dilute urine (ADH suppressed or not acting)</td></tr>
-      <tr><td>U<sub>osm</sub> &gt; 100 mOsm/kg</td><td>Retaining water: ADH is acting</td></tr>
-      <tr><td>U<sub>Na</sub> ≤ 30 mEq/L</td><td>Retaining sodium: the kidney senses low effective volume</td></tr>
-      <tr><td>U<sub>Na</sub> &gt; 30 mEq/L</td><td>Excreting sodium (normal volume, diuretics, or renal sodium loss)</td></tr>
+      <tr><td>Urine glucose present (e.g., 4+)</td><td>Losing water: glucose holds water in the tubule (osmotic diuresis). A high U<sub>osm</sub> can reflect glucose, ADH, or both; the large urine volume shows water is being lost</td></tr>
+      <tr><td>U<sub>osm</sub> ≤ 100 mOsm/kg</td><td>Losing water: maximally dilute urine (ADH suppressed or not acting)</td></tr>
+      <tr><td>U<sub>osm</sub> &gt; 100 mOsm/kg</td><td>Conserving water: ADH is acting</td></tr>
+      <tr><td>U<sub>Na</sub> ≤ 30 mEq/L</td><td>Conserving sodium (sodium avid): the kidney senses low effective arterial blood volume</td></tr>
+      <tr><td>U<sub>Na</sub> &gt; 30 mEq/L</td><td>Not sodium avid: excreting sodium (normal volume, diuretics, or renal sodium loss). A spot U<sub>Na</sub> does not measure total sodium loss</td></tr>
     </tbody></table>
     <p className="hint">Check for urine glucose first. Cutoffs from Spasovski et al., 2014.</p>
   </>
@@ -258,16 +270,16 @@ function Intro({ onStart, started }: { onStart: () => void; started: boolean }) 
       <ul>
         <li>The intracellular fluid compartment (<b>ICF</b>, pink) is on the left, and the extracellular fluid compartment (<b>ECF</b>, green) is on the right. The vertical line represents the cell membrane.</li>
         <li><b>Width</b> represents volume in liters. <b>Height</b> represents osmolality in mOsm/kg.</li>
-        <li>Dashed outlines show normal values: ICF 28 L, ECF 14 L, and osmolality 290 mOsm/kg.</li>
+        <li>Dashed outlines show the normal size of each compartment and normal osmolality. Widths are schematic: they show the direction and relative size of a change, not a measured volume.</li>
         <li>Water crosses cell membranes until effective osmolality is equal on both sides.</li>
       </ul>
       <h3>Each case has six steps</h3>
       <ol>
         <li><b>Identify what is affected:</b> From the vital signs and mental status, determine whether the circulation, the brain, both, or neither is affected.</li>
         <li><b>Assess ECF volume:</b> Use the clinical findings to classify ECF volume as decreased, normal, or increased.</li>
-        <li><b>Evaluate osmolality and tonicity:</b> Calculate serum osmolality using sodium, glucose, and BUN; then determine effective osmolality using sodium and glucose.</li>
-        <li><b>Predict the cellular response:</b> Determine which way water moves, how cell volume changes, and what this means for the brain.</li>
-        <li><b>Evaluate the kidney response:</b> Interpret the urine findings and decide whether the renal response is appropriate.</li>
+        <li><b>Calculate osmolality and tonicity:</b> Calculate total serum osmolality using sodium, glucose, and BUN; then calculate effective osmolality (tonicity) using sodium and glucose.</li>
+        <li><b>Predict the cellular response:</b> Use tonicity to determine which way water moves, how cell volume changes, and what this means for the brain.</li>
+        <li><b>Evaluate the kidney response:</b> Interpret the urine findings and decide whether the renal response is compensatory, maladaptive, or a primary driver of the disorder.</li>
         <li><b>Summarize the case:</b> Explain what happened physiologically and identify the findings that support your explanation.</li>
       </ol>
       <p className="hint">Four cases, about 5 minutes each.</p>
@@ -290,11 +302,11 @@ const SOURCES: { text: string; url?: string; why: string }[] = [
   { text: 'Mange K, Matsuura D, Cizman B, et al. Language guiding therapy: the case of dehydration versus volume depletion. Ann Intern Med 1997;127:848–853', url: 'https://pubmed.ncbi.nlm.nih.gov/9382413/',
     why: 'Separates dehydration (water deficit with hypertonicity, affecting cells) from ECF volume depletion (loss of total body sodium, affecting the circulation): the same split this activity teaches.' },
   { text: 'Spasovski G, et al. Clinical practice guideline on diagnosis and treatment of hyponatraemia. Eur J Endocrinol 2014;170:G1–G47', url: 'https://doi.org/10.1530/EJE-13-1020',
-    why: 'Source of the urine cutoffs in the Kidney step (urine osmolality 100 mOsm/kg; urine Na⁺ 30 mEq/L) and of grading hyponatremia symptoms by severity, used in “What is affected?” (nausea counts as a moderately severe symptom).' },
+    why: 'Source of the urine cutoffs in the Kidney step (urine osmolality 100 mOsm/kg; urine Na⁺ 30 mEq/L) and of grading hyponatremia symptoms by severity, used in “What is affected?” (nausea without vomiting is moderately severe, but the guideline cautions against attributing nonspecific symptoms to mild hyponatremia; case 2 accepts “Brain only” or “Neither”). Defines chronic hyponatremia as present for more than 48 h.' },
   { text: 'Verbalis JG, et al. Diagnosis, evaluation, and treatment of hyponatremia: expert panel recommendations. Am J Med 2013;126:S1–S42', url: 'https://doi.org/10.1016/j.amjmed.2013.07.006',
-    why: 'Diagnostic criteria for SIADH used in case 2: low serum osmolality, concentrated urine, urine Na⁺ above 30, clinical euvolemia, and normal thyroid and adrenal function.' },
+    why: 'Diagnostic criteria for SIADH used in case 2: low serum osmolality, concentrated urine, urine Na⁺ above 30, clinical euvolemia, and normal thyroid and adrenal function. Also describes brain adaptation to hyponatremia (loss of electrolytes, then organic osmolytes, over 24–48 h).' },
   { text: 'Umpierrez GE, et al. Hyperglycemic crises in adults with diabetes: a consensus report. Diabetes Care 2024;47:1257–1275', url: 'https://doi.org/10.2337/dci24-0032',
-    why: 'Diagnostic criteria for HHS used in case 4: glucose ≥ 600 mg/dL, effective osmolality > 300 or total osmolality > 320 mOsm/kg, pH ≥ 7.3, without significant ketosis.' },
+    why: 'Diagnostic criteria for HHS used in case 4: glucose ≥ 600 mg/dL; effective osmolality > 300 or total osmolality > 320 mOsm/kg; β-hydroxybutyrate < 3.0 mmol/L (or urine ketones below 2+); pH ≥ 7.3 and bicarbonate ≥ 15 mmol/L. Altered mental status is no longer a diagnostic criterion.' },
   { text: 'White RT, Gunstone RF. Probing Understanding. London: Falmer Press; 1992',
     why: 'Predict–observe–explain, the structure of each step: students predict, the diagram shows the result, and the feedback explains it.' },
 ];
@@ -323,17 +335,18 @@ function Reference({ onClose }: { onClose: () => void }) {
 
       <h3>Serum osmolality</h3>
       <ul>
-        <li>Calculated osmolality = 2 × Na⁺ + glucose/18 + BUN/2.8 (glucose and BUN in mg/dL). The laboratory also measures it directly.</li>
-        <li>Na⁺ (with its anions) accounts for most of it, so Na⁺ usually tracks osmolality. Very high glucose is the exception: Na⁺ can be low while osmolality is high.</li>
-        <li>Urea crosses cell membranes, so it raises osmolality on both sides equally and does not move water. BUN is raised in case 4.</li>
+        <li>Total serum osmolality = 2 × Na⁺ + glucose/18 + BUN/2.8 (glucose and BUN in mg/dL). The laboratory also measures it directly.</li>
+        <li>Effective osmolality (tonicity) = 2 × Na⁺ + glucose/18. Urea crosses cell membranes, so it raises osmolality on both sides equally and does not cause a sustained water shift. Tonicity predicts water movement across cell membranes.</li>
+        <li>Sodium salts usually set tonicity, so Na⁺ usually tracks it. Glucose matters when it is high: Na⁺ can be low while tonicity is high (case 4). BUN is raised in case 4.</li>
       </ul>
       <RefRanges />
 
       <h3>The diagram</h3>
       <ul>
         <li>The cell membrane is the vertical line. ICF (cells, pink) is on the left; ECF (green) is on the right.</li>
-        <li>Width is volume (L). Height is osmolality (mOsm/kg). Dashed outlines show normal: ICF 28 L, ECF 14 L, 290 mOsm/kg.</li>
-        <li>Water moves until both sides have the same osmolality: ECF osmolality down → cells swell; up → cells shrink.</li>
+        <li>Width is volume (schematic). Height is osmolality (mOsm/kg). Dashed outlines show normal size and normal osmolality.</li>
+        <li>Steps 1–3 show total serum osmolality (normal 290). From step 4 the height is tonicity (normal 285), because tonicity decides water movement.</li>
+        <li>Water moves until both sides have the same tonicity: ECF tonicity down → cells swell; up → cells shrink. The step 3–4 picture with unequal heights is a conceptual snapshot before osmotic equilibration; in the patient, water has already redistributed.</li>
       </ul>
 
       <h3>The six states</h3>
@@ -347,8 +360,8 @@ function Reference({ onClose }: { onClose: () => void }) {
       <ul>
         <li><b>Case 1:</b> isotonic loss decreases ECF volume but leaves ICF volume unchanged, because osmolality does not change.</li>
         <li><b>Case 2:</b> in SIADH, most retained water moves into cells, so ECF volume looks normal at the bedside.</li>
-        <li><b>Case 3:</b> in heart failure, low renal perfusion keeps the kidney retaining sodium and water even though ECF volume is increased.</li>
-        <li><b>Case 4:</b> very high glucose lowers Na⁺ while raising osmolality, so cells shrink.</li>
+        <li><b>Case 3:</b> in heart failure, low effective arterial blood volume keeps the kidney conserving sodium and water even though ECF volume is increased: maladaptive compensation.</li>
+        <li><b>Case 4:</b> very high glucose lowers Na⁺ while raising tonicity, so cells shrink; glucosuria then drives ongoing water and sodium loss.</li>
       </ul>
 
       <h3>The cases</h3>
@@ -360,7 +373,7 @@ function Reference({ onClose }: { onClose: () => void }) {
       </tbody></table>
 
       <h3>Teaching model</h3>
-      <p>42 L total body water (ICF 28 L, ECF 14 L). Na⁺ salts and glucose stay in the ECF; ICF solute is fixed; urea spreads through all body water. Osmolality is shown in mOsm/kg, taking 1 L of body water as 1 kg. Urine values are typical values chosen to match the guideline cutoffs. This is a teaching tool, not a guide to treatment.</p>
+      <p>42 L total body water (ICF 28 L, ECF 14 L). Na⁺ salts and glucose stay in the ECF; ICF solute is fixed; urea spreads through all body water. Osmolality is shown in mOsm/kg, taking 1 L of body water as 1 kg. Compartment widths are schematic model outputs, not clinical measurements; the examination establishes the direction of change, not an exact volume. The model shows the acute water shift only; it does not show the brain's osmolyte adaptation over 24–48 hours. Urine values are typical values chosen to match the guideline cutoffs. This is a teaching tool, not a guide to treatment.</p>
 
       <h3>Sources</h3>
       <p className="hint">Each source is followed by what it supports in this activity.</p>
@@ -380,11 +393,13 @@ export default function BedsideFlow() {
   const [vol, setVol] = useState<Vol>();
   const [osmGuess, setOsmGuess] = useState<Snap>();
   const [osmChecked, setOsmChecked] = useState(false);
+  const [totIn, setTotIn] = useState('');   // student's total serum osmolality
+  const [effIn, setEffIn] = useState('');   // student's effective osmolality (tonicity)
   const [icfGuess, setIcfGuess] = useState<Snap>();
   const [icfChecked, setIcfChecked] = useState(false);
-  const [water, setWater] = useState<'holding' | 'dumping'>();
+  const [water, setWater] = useState<'holding' | 'losing'>();
   const [salt, setSalt] = useState<'holding' | 'losing'>();
-  const [role, setRole] = useState<'homeostatic' | 'problem'>();
+  const [role, setRole] = useState<Role>();
   const [kidneyChecked, setKidneyChecked] = useState(false);
   const [result, setResult] = useState<Result>({});
   const [flash, setFlash] = useState(0);
@@ -425,13 +440,17 @@ export default function BedsideFlow() {
   const calcOsm = 2 * labNa + labGlu / 18 + labBun / 2.8;
   const osmDir: Snap = calcOsm < OSM_LO ? -1 : calcOsm > OSM_HI ? 1 : 0;
   const osmLab = Math.round(calcOsm);   // shown as the measured value
+  const calcEff = 2 * labNa + labGlu / 18;   // effective osmolality (tonicity): urea left out
+  const effLab = Math.round(calcEff);
+  const totNum = parseFloat(totIn), effNum = parseFloat(effIn);
+  const totOk = Math.abs(totNum - calcOsm) <= CALC_TOL, effOk = Math.abs(effNum - calcEff) <= CALC_TOL;
   const truthIcfDir = dirOf(truth.icf - BASE.icf, 0.1);
   // Cells start at their normal effective osmolality plus this patient's urea (urea crosses cell membranes).
-  const cellsStart = NORMAL;   // cells start at normal; water has not moved yet
+  const cellsStart = NORMAL;   // steps 1–3: cells drawn at normal total osmolality; water has not moved yet
   const scaleMax = 380;
 
   const reset = (i: number) => {
-    setCi(i); setStep(0); setMaxStep(0); setAff(undefined); setVol(undefined); setOsmGuess(undefined); setOsmChecked(false);
+    setCi(i); setStep(0); setMaxStep(0); setAff(undefined); setVol(undefined); setOsmGuess(undefined); setOsmChecked(false); setTotIn(''); setEffIn('');
     setIcfGuess(undefined); setIcfChecked(false); setWater(undefined); setSalt(undefined); setRole(undefined); setKidneyChecked(false);
     setResult({}); showShift('after');
   };
@@ -442,11 +461,15 @@ export default function BedsideFlow() {
   // The cells start at normal; in the Cells step water moves until they match the serum.
   const examEcf = { ecf: truth.ecf, icf: BASE.icf, osm: cellsStart };
   const gradient = { ...examEcf, ecfOsm: osmLab };
-  const final = { ecf: truth.ecf, icf: truth.icf, osm: osmLab };
+  // From step 4 the height is tonicity: cells start at normal tonicity, the ECF at the calculated effective osmolality.
+  const TON = { normal: NORMAL_TON, axisLabel: 'Tonicity (mOsm/kg)' };
+  const tonGradient = { ecf: truth.ecf, icf: BASE.icf, osm: NORMAL_TON, ecfOsm: effLab, ...TON };
+  const final = { ecf: truth.ecf, icf: truth.icf, osm: effLab, ...TON };
   const osmLine: Line = { v: osmLab, text: `Serum osmolality ${osmLab}`, kind: 'truth' };
   const guessLine = (g: Snap | undefined): Line[] => g != null ? [{ v: OSM_SNAPS[g], text: 'your answer', kind: 'pred' }] : [];
   // Chart rows the current step uses are highlighted; the others are dimmed.
-  const ROWS: Record<number, string[]> = { 0: ['vitals', 'mental'], 1: ['exam', 'tests'], 2: ['serum'], 4: ['urine'] };
+  // Other tests are highlighted in step 2 only when they bear on ECF volume (case 3: chest X-ray, BNP).
+  const ROWS: Record<number, string[]> = { 0: ['vitals', 'mental', 'symptoms'], 1: ['exam', ...(c.testsVolume ? ['tests'] : [])], 2: ['serum'], 4: ['urine'] };
   const rowCls = (k: string) => { const on = ROWS[step]; return on ? (on.includes(k) ? 'hl' : 'dim') : undefined; };
   // The same handlers serve the panel buttons and the outlines on the diagram.
   const pickVol = (v: Vol) => { if (vol != null) return; setVol(v); setFlash(f => f + 1); record({ vol: v === c.volume || (c.volumeAlso ?? []).includes(v) }); };
@@ -462,11 +485,11 @@ export default function BedsideFlow() {
   else if (step === 1) diag = <Diagram max={scaleMax} {...examEcf} focus="width" ghost={{ kind: 'width', options: VOL_OPTS, chosen: vol }} />;
   else if (step === 2 && !osmChecked)
     diag = <Diagram max={scaleMax} {...examEcf} focus="height" ghost={{ kind: 'height', options: OSM_OPTS, chosen: osmGuess, onPick: pickOsm }} />;
-  else if (step === 2) diag = <Diagram max={scaleMax} {...gradient} showOsm focus="height" lines={[osmLine, ...(osmGuess != null && osmGuess !== osmDir ? guessLine(osmGuess).map(l => ({ ...l, kind: 'wrong' as const })) : [])]} />;
+  else if (step === 2) diag = <Diagram max={scaleMax} {...gradient} showOsm focus="height" stage={osmDir !== 0 ? EQ_BEFORE : undefined} lines={[osmLine, ...(osmGuess != null && osmGuess !== osmDir ? guessLine(osmGuess).map(l => ({ ...l, kind: 'wrong' as const })) : [])]} />;
   else if (step === 3 && !icfChecked)
-    diag = <Diagram max={scaleMax} {...gradient} showOsm focus="membrane" ghost={{ kind: 'arrow', options: ICF_OPTS, chosen: icfGuess, onPick: pickIcf }} />;
-  else if (step === 3) diag = <Diagram max={scaleMax} {...final} showOsm focus="membrane" arrow={truthIcfDir} />;
-  else diag = <Diagram max={scaleMax} {...final} showOsm focus={step === 4 ? 'dim' : undefined} />;
+    diag = <Diagram max={scaleMax} {...tonGradient} showOsm focus="membrane" stage={truthIcfDir !== 0 ? EQ_BEFORE : undefined} ghost={{ kind: 'arrow', options: ICF_OPTS, chosen: icfGuess, onPick: pickIcf }} />;
+  else if (step === 3) diag = <Diagram max={scaleMax} {...final} showOsm focus="membrane" arrow={truthIcfDir} stage={EQ_AFTER} />;
+  else diag = <Diagram max={scaleMax} {...final} showOsm focus={step === 4 ? 'dim' : undefined} stage={EQ_AFTER} />;
 
   // Only the first answer to each question is scored; Reset and Back never change it.
   const record = (r: Result) => setResult(prev => {
@@ -478,7 +501,7 @@ export default function BedsideFlow() {
   const redo = (n: number) => {
     if (n === 0) setAff(undefined);
     if (n === 1) setVol(undefined);
-    if (n === 2) { setOsmGuess(undefined); setOsmChecked(false); }
+    if (n === 2) { setOsmGuess(undefined); setOsmChecked(false); setTotIn(''); setEffIn(''); }
     if (n === 3) { setIcfGuess(undefined); setIcfChecked(false); showShift('after'); }
     if (n === 4) { setWater(undefined); setSalt(undefined); setRole(undefined); setKidneyChecked(false); }
   };
@@ -539,6 +562,7 @@ export default function BedsideFlow() {
           <dl className="chart" aria-label="Patient chart">
             <div className={rowCls('vitals')}><dt>Vital signs</dt><dd><span>{c.danger.circulation}</span></dd></div>
             <div className={rowCls('mental')}><dt>Mental status</dt><dd><span>{c.danger.brain}</span></dd></div>
+            {c.symptoms && <div className={rowCls('symptoms')}><dt>Symptoms</dt><dd><span>{c.symptoms}</span></dd></div>}
             {maxStep >= 1 && <div className={rowCls('exam')}><dt>Exam</dt><dd>{c.exam.map(x => <span key={x}>{x}</span>)}</dd></div>}
             {maxStep >= 1 && c.tests && c.tests.length > 0 && <div className={rowCls('tests')}><dt>Other tests</dt><dd>{c.tests.map(x => <span key={x}>{x}</span>)}</dd></div>}
             {maxStep >= 2 && <div className={rowCls('serum')}><dt>Serum</dt><dd>
@@ -546,7 +570,7 @@ export default function BedsideFlow() {
               <span className="v">Glucose {labGlu} mg/dL</span>
               <span className="v">BUN {labBun} mg/dL</span>
               <span className="v">Hct {f0(L.hct)}%</span>
-              {(osmChecked || maxStep > 2) && <span className="v">Osmolality {osmLab} mOsm/kg (measured)</span>}
+              {(osmChecked || maxStep > 2) && <><span className="v">Osmolality {osmLab} mOsm/kg (measured)</span><span className="v">Effective osmolality {effLab} mOsm/kg (calculated)</span></>}
             </dd></div>}
             {maxStep >= 4 && <div className={rowCls('urine')}><dt>Urine</dt><dd>
               <span className="v">Osmolality {c.urine.osm} mOsm/kg</span>
@@ -575,7 +599,7 @@ export default function BedsideFlow() {
                 onPick={v => { setAff(v); record({ aff: v === c.dangerKey || (c.dangerAlso ?? []).includes(v) }); }} />
               {aff != null && <>
                 <Verdict ok={aff === c.dangerKey || (c.dangerAlso ?? []).includes(aff)}>{c.affectedNote}</Verdict>
-                <p className="hint">Circulation depends mainly on ECF volume (the amount of sodium); the brain depends on cell volume (osmolality, set mainly by the sodium concentration). The next steps check each one.</p>
+                <p className="hint">The next steps explain the fluid changes behind these findings.</p>
                 <div className="row"><button className="primary" onClick={() => go(1)}>Next: ECF volume</button>{resetBtn(0)}</div>
               </>}
             </div>
@@ -589,7 +613,7 @@ export default function BedsideFlow() {
               {vol == null && <p className="hint tapcue">Tap a yellow label on the diagram: decreased, normal or increased.</p>}
               {vol != null && <>
                 <Verdict ok={volOk}>{c.volumeNote}</Verdict>
-                <p className="hint">The diagram now shows this patient’s ECF volume, {f1(truth.ecf)} L (dashed = normal, 14 L). Its height, the osmolality, comes next.</p>
+                <p className="hint">The diagram now shows the direction and relative size of the ECF volume change (dashed = normal). The width is schematic, not a measured volume. Its height, the osmolality, comes next.</p>
                 <div className="row"><button className="primary" onClick={() => go(2)}>Next: osmolality</button>{resetBtn(1)}</div>
               </>}
             </div>
@@ -597,24 +621,33 @@ export default function BedsideFlow() {
 
           {step === 2 && (
             <div className="stepbox">
-              <h3>3 · Calculate serum osmolality</h3>
-              <p className="lead">Na⁺ and glucose are the main ECF solutes. Calculate serum osmolality from the highlighted serum results above:</p>
-              <p className="formula mono">2 × Na⁺ + glucose/18 + BUN/2.8</p>
+              <h3>3 · Calculate osmolality and tonicity</h3>
+              <p className="lead">Use the highlighted serum results above. Sodium salts usually set tonicity; glucose matters when it is high. Urea (BUN) crosses cell membranes, so it adds to total osmolality but not to tonicity.</p>
+              <p className="formula mono">Total serum osmolality = 2 × Na⁺ + glucose/18 + BUN/2.8</p>
+              <p className="formula mono">Effective osmolality (tonicity) = 2 × Na⁺ + glucose/18</p>
               <details className="hintbox">
                 <summary>Show reference values</summary>
                 <RefRanges />
               </details>
-              <p className="q">Serum osmolality is:</p>
+              <div className="calcrow">
+                <label>Total serum osmolality <input type="number" inputMode="decimal" value={totIn} disabled={osmChecked} onChange={e => setTotIn(e.target.value)} aria-label="Total serum osmolality, mOsm/kg" /> mOsm/kg</label>
+                <label>Effective osmolality (tonicity) <input type="number" inputMode="decimal" value={effIn} disabled={osmChecked} onChange={e => setEffIn(e.target.value)} aria-label="Effective osmolality, mOsm/kg" /> mOsm/kg</label>
+              </div>
+              <p className="q">Total serum osmolality is:</p>
               {!osmChecked && <>
-                <p className="hint tapcue">Tap a yellow label on the diagram: low, normal or high. Then Check.</p>
-                <button className="primary" disabled={osmGuess == null}
+                <p className="hint tapcue">Enter both values, then tap a yellow label on the diagram: low, normal or high. Then Check.</p>
+                <button className="primary" disabled={osmGuess == null || totIn.trim() === '' || effIn.trim() === ''}
                   onClick={() => { setOsmChecked(true); record({ osm: osmGuess === osmDir }); }}>Check</button>
               </>}
               {osmChecked && <>
-                <Verdict ok={osmGuess === osmDir}>
-                  Calculated serum osmolality is 2 × {labNa} + {labGlu}/18 + {labBun}/2.8 = <b>{f0(calcOsm)} mOsm/kg</b>, {osmDir === 0 ? 'within' : osmDir < 0 ? 'below' : 'above'} the normal range ({OSM_LO}–{OSM_HI}). The measured value, now in the chart, agrees. {c.osmNote}
+                <Verdict label="Total" ok={totOk}>2 × {labNa} + {labGlu}/18 + {labBun}/2.8 = <b>{f0(calcOsm)} mOsm/kg</b>{!totOk && Number.isFinite(totNum) && <> (you entered {totIn})</>}.</Verdict>
+                <Verdict label="Effective" ok={effOk}>2 × {labNa} + {labGlu}/18 = <b>{f0(calcEff)} mOsm/kg</b>{!effOk && Number.isFinite(effNum) && <> (you entered {effIn})</>}. Effective osmolality leaves out urea, which does not cause a sustained water shift.</Verdict>
+                <Verdict label="Classification" ok={osmGuess === osmDir}>
+                  Total serum osmolality of {f0(calcOsm)} mOsm/kg is {osmDir === 0 ? 'within' : osmDir < 0 ? 'below' : 'above'} the normal range ({OSM_LO}–{OSM_HI}). The measured value, now in the chart, agrees. {c.osmNote}
                 </Verdict>
-                <p className="hint">The ECF is now drawn at the serum osmolality ({osmLab}). The cells are still at normal ({cellsStart}): water has not moved yet. That is the next step.</p>
+                <p className="hint">{osmDir === 0
+                  ? 'The ECF is now drawn at the total serum osmolality, the same as the cells.'
+                  : `The ECF is now drawn at the total serum osmolality; the cells are still drawn at normal (${cellsStart}). This is a conceptual picture of the acute change before osmotic equilibration, not the patient's current state: in the patient, water has already redistributed. The next step shows the new equilibrium.`}</p>
                 <div className="row"><button className="primary" onClick={() => go(3)}>Next: cells</button>{resetBtn(2)}</div>
               </>}
             </div>
@@ -623,7 +656,7 @@ export default function BedsideFlow() {
           {step === 3 && (
             <div className="stepbox">
               <h3>4 · Predict the cellular response</h3>
-              <p className="lead">Serum (ECF) osmolality is {DIRWORD[osmDir]} ({osmLab}){osmDir !== 0 && <>; the cells are still at normal ({cellsStart})</>}.</p>
+              <p className="lead">From here the diagram shows tonicity (effective osmolality), because tonicity decides water movement. ECF tonicity is {effLab} mOsm/kg{truthIcfDir !== 0 ? <>; the cells are drawn at normal tonicity ({NORMAL_TON}) to show the acute shift before osmotic equilibration.</> : <>, the same as the cells ({NORMAL_TON}).</>}</p>
               <p className="q">What is the net direction of water movement across the cell membrane?</p>
               {!icfChecked && <>
                 <p className="hint tapcue">Tap a yellow label on the diagram: water into cells, no net water shift, or water out of cells. Then Check.</p>
@@ -631,9 +664,9 @@ export default function BedsideFlow() {
                   onClick={() => { setIcfChecked(true); record({ icf: icfGuess === truthIcfDir }); showShift('after'); }}>Check</button>
               </>}
               {icfChecked && <>
-                <Verdict label="Water" ok={icfGuess === truthIcfDir}>{truthIcfDir !== 0 && <>Water moves toward the higher osmolality. </>}{c.icfNote} ICF {f1(truth.icf)} L (normal 28).</Verdict>
+                <Verdict label="Water" ok={icfGuess === truthIcfDir}>{truthIcfDir !== 0 && <>Water moves toward the higher tonicity. </>}{c.icfNote}</Verdict>
                 <p className="brain"><b>Brain:</b> {c.brainNote}</p>
-                <p className="hint">{truthIcfDir === 0 ? 'On the diagram, the cells stay at their normal size.' : 'On the diagram, the dashed outline is the cells before water moved; the pink block is after.'}</p>
+                <p className="hint">{truthIcfDir === 0 ? 'On the diagram, the cells stay at their normal size.' : 'On the diagram, the dashed outline is the normal cell size, where the cells started; the pink block is the cells at osmotic equilibrium, the patient’s current state.'}</p>
                 <div className="row"><button className="primary" onClick={() => go(4)}>Next: kidney</button>{resetBtn(3)}</div>
               </>}
             </div>
@@ -647,21 +680,25 @@ export default function BedsideFlow() {
                 <summary>Show how to read the urine</summary>
                 <UrineGuide />
               </details>
-              <p className="q">Water: the kidney is</p>
+              <p className="q">Water: is the kidney conserving water (concentrated urine) or losing water?</p>
               <Choice label="Water" value={water} disabled={kidneyChecked}
-                options={[{ v: 'holding' as const, text: 'Retaining water' }, { v: 'dumping' as const, text: 'Excreting excess water' }]} onPick={setWater} />
-              <p className="q">Sodium: the kidney is</p>
+                options={[{ v: 'holding' as const, text: 'Conserving water' }, { v: 'losing' as const, text: 'Losing water' }]} onPick={setWater} />
+              <p className="q">Sodium: is the kidney sodium avid (conserving sodium)?</p>
               <Choice label="Sodium" value={salt} disabled={kidneyChecked}
-                options={[{ v: 'holding' as const, text: 'Retaining sodium' }, { v: 'losing' as const, text: 'Excreting sodium' }]} onPick={setSalt} />
-              <p className="q">The kidney’s response is:</p>
-              <Choice label="Kidney's response" value={role} disabled={kidneyChecked}
-                options={[{ v: 'homeostatic' as const, text: 'Appropriate compensation' }, { v: 'problem' as const, text: 'Inappropriate response' }]} onPick={setRole} />
+                options={[{ v: 'holding' as const, text: 'Conserving sodium (sodium avid)' }, { v: 'losing' as const, text: 'Excreting sodium (not sodium avid)' }]} onPick={setSalt} />
+              <p className="q">Net effect: the renal response is</p>
+              <Choice label="Net renal effect" value={role} disabled={kidneyChecked}
+                options={[
+                  { v: 'compensatory' as Role, text: 'Compensatory: corrects the disturbance' },
+                  { v: 'maladaptive' as Role, text: 'Maladaptive: responds to a real physiologic signal but worsens the disorder' },
+                  { v: 'driver' as Role, text: 'Primary driver: causes or sustains the disorder' },
+                ]} onPick={setRole} />
               {!kidneyChecked && <button className="primary" disabled={water == null || salt == null || role == null}
                 onClick={() => { setKidneyChecked(true); record({ water: water === c.water, salt: salt === c.salt, role: role === c.kidneyRole }); }}>Check</button>}
               {kidneyChecked && <>
                 <Verdict label="Water" ok={water === c.water}>{c.waterNote}</Verdict>
                 <Verdict label="Sodium" ok={salt === c.salt}>{c.saltNote}</Verdict>
-                <Verdict label="Response" ok={role === c.kidneyRole}>{c.roleNote}</Verdict>
+                <Verdict label="Net effect" ok={role === c.kidneyRole}>{c.roleNote}</Verdict>
                 <div className="row"><button className="primary" onClick={() => { go(5); setHistory(h => ({ ...h, [c.id]: result })); }}>Next: case summary</button>{resetBtn(4)}</div>
               </>}
             </div>
@@ -685,9 +722,9 @@ export default function BedsideFlow() {
                         const circ = c.dangerKey === 'circulation' || c.dangerKey === 'both';
                         const size = (d: number, more: string, less: string) => Math.abs(d) < 1.5 ? (Math.abs(d) < 0.1 ? 'the same as' : `close to`) : d > 0 ? more : less;
                         return <>
-                          <span><b>Width:</b> ECF {size(dE, 'wider than', 'narrower than')} the dashed normal ({f1(truth.ecf)} L vs 14) → ECF volume {VOLWORD[c.volume]} → circulation {circ ? 'affected' : 'not affected'}.</span>
-                          <span><b>Height:</b> {osmDir === 0 ? 'at' : osmDir > 0 ? 'above' : 'below'} the normal line ({osmLab} vs 290) → osmolality {DIRWORD[osmDir]} → {truthIcfDir > 0 ? 'water moved into the cells' : truthIcfDir < 0 ? 'water moved out of the cells' : 'no water moved'}.</span>
-                          <span><b>ICF (cells):</b> {Math.abs(dI) < 0.1 ? 'the same size as' : `${Math.abs(dI) < 1.5 ? 'slightly ' : ''}${dI > 0 ? 'larger' : 'smaller'} than`} the dashed normal ({f1(truth.icf)} L vs 28) → ICF volume {truthIcfDir > 0 ? 'increased' : truthIcfDir < 0 ? 'decreased' : 'unchanged'} → brain {c.brainShort}.</span>
+                          <span><b>Width:</b> ECF {size(dE, 'wider than', 'narrower than')} the dashed normal → ECF volume {c.volume === 'euvolemic' ? 'clinically normal' : VOLWORD[c.volume]} → circulation {circ ? 'affected' : 'not affected'}.</span>
+                          <span><b>Height:</b> {truthIcfDir === 0 ? 'at' : truthIcfDir > 0 ? 'below' : 'above'} the normal line (tonicity {effLab} vs {NORMAL_TON}; total osmolality {osmLab}) → tonicity {truthIcfDir === 0 ? 'normal' : truthIcfDir > 0 ? 'low' : 'high'} → {truthIcfDir > 0 ? 'net water shift into the cells' : truthIcfDir < 0 ? 'net water shift out of the cells' : 'no net water shift'}.</span>
+                          <span><b>ICF (cells):</b> {Math.abs(dI) < 0.1 ? 'the same size as' : `${Math.abs(dI) < 1.5 ? 'slightly ' : ''}${dI > 0 ? 'larger' : 'smaller'} than`} the dashed normal → ICF volume {truthIcfDir > 0 ? 'increased' : truthIcfDir < 0 ? 'decreased' : 'unchanged'} → brain {c.brainShort}.</span>
                         </>;
                       })()}</dd></div>
                       <div><dt>Affected</dt><dd>{c.debrief.affected}</dd></div>
@@ -713,7 +750,7 @@ export default function BedsideFlow() {
           <div className={`diagwrap${pinned ? ' pinned' : ''}`} ref={diagRef}>
             {maxStep >= 2 && <div className="minilabs mono" aria-hidden="true">
               <span>Na⁺ {labNa}</span><span>Glu {labGlu}</span><span>BUN {labBun}</span>
-              {(osmChecked || maxStep > 2) && <span>Osm {osmLab}</span>}
+              {(osmChecked || maxStep > 2) && <><span>Osm {osmLab}</span><span>Eff {effLab}</span></>}
               {maxStep >= 4 && <><span>U<sub>osm</sub> {c.urine.osm}</span><span>U<sub>Na</sub> {c.urine.na}</span></>}
             </div>}
             {diag}

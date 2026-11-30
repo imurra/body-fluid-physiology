@@ -303,3 +303,10 @@ html, body { overflow-anchor: none; }
 .diagwrap.pinned .diagnote { display: none; }
 .dy-svg .pill text .pillval { font-weight: 500; font-size: 12.5px; text-decoration: none; }
 .dy-svg .halo { paint-order: stroke; stroke: var(--panel, #fff); stroke-width: 4px; stroke-linejoin: round; }
+/* Zones and labels are separate layers (Nov 30 2026): hovering a zone still strengthens its outline. */
+.dy-svg g:hover > .ghost { stroke-opacity: 1; stroke-width: 3; }
+.dy-svg .stagecap { fill: var(--muted); font-family: var(--font-body); font-size: 13px; font-style: italic; }
+.calcrow { display: flex; flex-wrap: wrap; gap: 10px 18px; margin: 8px 0; }
+.calcrow label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.calcrow input { width: 6.5em; min-height: 40px; padding: 6px 8px; font: inherit; font-family: var(--font-num); border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); }
+.dy-svg .pill rect.hit, .dy-svg g:hover > .pill rect.hit, .dy-svg g:focus-visible > .pill rect.hit { fill: transparent; stroke: none; filter: none; }
